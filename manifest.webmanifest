@@ -1,6 +1,7 @@
 {
- "name": "حاسبة الإنارة",
- "short_name": "حاسبة الإنارة",
+ "name": "حاسبة الإنارة Beta",
+ "short_name": "الإنارة Beta",
+ "id": "./?app=luxcalc-beta",
  "lang": "ar",
  "dir": "rtl",
  "start_url": "./index.html",

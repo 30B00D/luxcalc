@@ -7,7 +7,7 @@
   // Typical design illuminance values (lux). Editable defaults, not a cited standard.
   var ROOM_PRESETS = {
     living: 150, bedroom: 100, kitchen: 300, office: 500,
-    bathroom: 200, corridor: 100, shop: 500, classroom: 300
+    bathroom: 200, corridor: 100, shop: 500, classroom: 300, showroom: 750
   };
 
   var DEFAULTS = {
@@ -85,9 +85,11 @@
         v.height - v.workPlane < 0.3) errors.height = 'height_low';
     if (Object.keys(errors).length) return { ok: false, errors: errors };
 
-    var area = v.length * v.width;
+    // irregular rooms (traced from an uploaded plan): real floor area and perimeter replace length × width
+    var poly = input.polyArea > 0 && input.polyPerimeter > 0;
+    var area = poly ? input.polyArea : v.length * v.width;
     var hm = v.height - v.workPlane;
-    var K = roomIndex(v.length, v.width, hm);
+    var K = poly ? 2 * area / (hm * input.polyPerimeter) : roomIndex(v.length, v.width, hm); // K = 2A / (Hm · P), same as L·W/(Hm(L+W)) for rectangles
     var ufAuto = v.uf === null;
     var uf = ufAuto ? estimateUF(K) : v.uf;
 
@@ -101,7 +103,7 @@
     return {
       ok: true,
       length: v.length, width: v.width, height: v.height, workPlane: v.workPlane,
-      area: area, roomIndex: K, mountingHeight: hm, uf: uf, ufAuto: ufAuto, mf: v.mf,
+      area: area, roomIndex: K, polygon: poly, mountingHeight: hm, uf: uf, ufAuto: ufAuto, mf: v.mf,
       lux: v.lux, efficacy: useLumens ? null : v.efficacy,
       lumensPerFixture: lumensPerFixture,
       requiredLumens: requiredLumens,
@@ -182,6 +184,12 @@
       var inset = Math.min(Math.max(o.inset || 0, 0.05), Math.min(L, W) / 2 - 0.05);
       var pts = perimeterPoints(n, L, W, inset);
       res = { inset: inset, points: pts || [{ x: L / 2, y: W / 2 }] };
+    } else if (kind === 'spacing') { // fixed distance between fixtures and from the walls
+      var spX = Math.max(0.2, o.spX || 1), spY = Math.max(0.2, o.spY || 1), ex = Math.max(0, o.edgeX == null ? 0.5 : o.edgeX), ey = Math.max(0, o.edgeY == null ? 0.5 : o.edgeY);
+      var cx = L - 2 * ex >= 0 ? Math.floor((L - 2 * ex) / spX + 1e-9) + 1 : 1, cy = W - 2 * ey >= 0 ? Math.floor((W - 2 * ey) / spY + 1e-9) + 1 : 1;
+      var x0 = L - 2 * ex < 0 ? L / 2 : o.center ? (L - (cx - 1) * spX) / 2 : ex, y0 = W - 2 * ey < 0 ? W / 2 : o.center ? (W - (cy - 1) * spY) / 2 : ey, sp2 = [];
+      for (var r2 = 0; r2 < cy; r2++) for (var c2 = 0; c2 < cx; c2++) sp2.push({ x: x0 + c2 * spX, y: y0 + r2 * spY });
+      res = { rows: cy, cols: cx, spacingX: spX, spacingY: spY, edgeX: x0, edgeY: y0, edgeX2: L - x0 - (cx - 1) * spX, edgeY2: W - y0 - (cy - 1) * spY, points: sp2 };
     } else if (kind === 'free' && o.free && o.free.length) {
       res = { points: o.free.map(function (p) {
         return { x: Math.min(Math.max(p.fx, 0), 1) * L, y: Math.min(Math.max(p.fy, 0), 1) * W };
@@ -209,6 +217,69 @@
       minSpacing: nn.length ? Math.min.apply(null, nn) : null,
       maxSpacing: nn.length ? Math.max.apply(null, nn) : null
     };
+  }
+
+  // ---------- Room outline traced from a plan (polygon in metres) ----------
+  function polyArea(pts) { var a = 0; for (var i = 0; i < pts.length; i++) { var p = pts[i], q = pts[(i + 1) % pts.length]; a += p.x * q.y - q.x * p.y; } return Math.abs(a) / 2; }
+  function polyPerimeter(pts) { var s = 0; for (var i = 0; i < pts.length; i++) { var p = pts[i], q = pts[(i + 1) % pts.length]; s += Math.hypot(q.x - p.x, q.y - p.y); } return s; }
+  function inPoly(x, y, pts) { var c = false; for (var i = 0, j = pts.length - 1; i < pts.length; j = i++) { var a = pts[i], b = pts[j];
+      if ((a.y > y) !== (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x) c = !c; } return c; }
+  function distToEdges(x, y, pts) { var d = Infinity; for (var i = 0; i < pts.length; i++) { var a = pts[i], b = pts[(i + 1) % pts.length], dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy || 1e-9;
+      var t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / l2)); d = Math.min(d, Math.hypot(x - a.x - t * dx, y - a.y - t * dy)); } return d; }
+  // Uniform grid over the outline's bounding box; keep the cell centres that lie well inside the room.
+  // The finest grid that still gives at least `count` fixtures inside wins (like the rectangular auto layout).
+  function layoutPolygon(count, pts, L, W, exact) {
+    count = Math.max(1, Math.round(count)); var best = null;
+    for (var cols = 1; cols <= 40; cols++) {
+      var rows = Math.max(1, Math.round(cols * W / L)), cw = L / cols, ch = W / rows, inside = [];
+      for (var r = 0; r < rows; r++) for (var c = 0; c < cols; c++) { var x = (c + 0.5) * cw, y = (r + 0.5) * ch;
+        if (inPoly(x, y, pts) && distToEdges(x, y, pts) >= Math.min(cw, ch) * 0.3) inside.push({ x: x, y: y }); }
+      if (inside.length >= count) { best = { rows: rows, cols: cols, spacingX: cw, spacingY: ch, edgeX: cw / 2, edgeY: ch / 2, points: inside }; break; }
+      best = { rows: rows, cols: cols, spacingX: cw, spacingY: ch, edgeX: cw / 2, edgeY: ch / 2, points: inside };
+    }
+    if (exact && best.points.length > count) { // exactly `count`: drop the fixtures closest to the walls first
+      best.points = best.points.map(function (p) { return { p: p, d: distToEdges(p.x, p.y, pts) }; }).sort(function (a, b) { return b.d - a.d; }).slice(0, count).map(function (o) { return o.p; })
+        .sort(function (a, b) { return a.y - b.y || a.x - b.x; });
+    }
+    best.kind = 'auto'; best.total = best.points.length; best.extra = exact ? 0 : Math.max(0, best.total - count); return best;
+  }
+
+  // Keep fixtures out of ceiling obstacles (AC vents, fan blade sweep): move each blocked fixture to the
+  // nearest free spot just outside the obstacle; drop it when no free spot is left. Obstacles: {x0,y0,x1,y1} or {x,y,r}.
+  function avoidObstacles(points, obstacles, L, W, o) {
+    o = o || {}; var gap = o.gap == null ? 0.1 : o.gap, minSp = o.minSpacing == null ? 0.3 : o.minSpacing, wall = o.wall == null ? 0.1 : o.wall;
+    function inside(p, ob) { return ob.r != null ? Math.hypot(p.x - ob.x, p.y - ob.y) < ob.r + gap - 1e-9 : p.x > ob.x0 - gap + 1e-9 && p.x < ob.x1 + gap - 1e-9 && p.y > ob.y0 - gap + 1e-9 && p.y < ob.y1 + gap - 1e-9; }
+    function blocked(p) { for (var i = 0; i < obstacles.length; i++) if (inside(p, obstacles[i])) return obstacles[i]; return null; }
+    function okRoom(p) { return p.x >= wall - 1e-9 && p.x <= L - wall + 1e-9 && p.y >= wall - 1e-9 && p.y <= W - wall + 1e-9; }
+    var out = [], moved = 0, removed = 0, keep = points.filter(function (p) { return !blocked(p); });
+    function farFromOthers(p) { for (var i = 0; i < keep.length; i++) if (Math.hypot(p.x - keep[i].x, p.y - keep[i].y) < minSp - 1e-9) return false; return true; }
+    points.forEach(function (p) {
+      var ob = blocked(p);
+      if (!ob) { out.push(p); return; }
+      var c = [], e = gap + 0.02;
+      if (ob.r != null) { var dx = p.x - ob.x, dy = p.y - ob.y, d = Math.hypot(dx, dy) || 1e-6; if (Math.hypot(dx, dy) < 1e-6) { dx = 1; dy = 0; d = 1; }
+        for (var k = 0; k < 8; k++) { var a0 = Math.atan2(dy, dx) + k * Math.PI / 4; c.push({ x: ob.x + Math.cos(a0) * (ob.r + e), y: ob.y + Math.sin(a0) * (ob.r + e) }); } }
+      else c.push({ x: ob.x0 - e, y: p.y }, { x: ob.x1 + e, y: p.y }, { x: p.x, y: ob.y0 - e }, { x: p.x, y: ob.y1 + e });
+      c = c.filter(function (q) { return okRoom(q) && !blocked(q) && farFromOthers(q); })
+           .sort(function (a1, b1) { return Math.hypot(a1.x - p.x, a1.y - p.y) - Math.hypot(b1.x - p.x, b1.y - p.y); });
+      if (c.length) { out.push({ x: c[0].x, y: c[0].y, moved: true }); keep.push(c[0]); moved++; } else removed++;
+    });
+    return { points: out, moved: moved, removed: removed };
+  }
+  // Suspended tile ceilings: put each fixture in the middle of its tile; two fixtures in one tile become one.
+  function snapToTiles(points, L, W, tile) {
+    tile = tile || 0.6; var seen = {}, out = [], merged = 0;
+    points.forEach(function (p) {
+      var i = Math.min(Math.max(Math.floor(p.x / tile), 0), Math.max(0, Math.ceil(L / tile) - 1)), j = Math.min(Math.max(Math.floor(p.y / tile), 0), Math.max(0, Math.ceil(W / tile) - 1));
+      var x = Math.min((i + 0.5) * tile, (i * tile + L) / 2), y = Math.min((j + 0.5) * tile, (j * tile + W) / 2), k = i + ',' + j;
+      if (seen[k]) { merged++; return; } seen[k] = 1; out.push({ x: x, y: y });
+    });
+    return { points: out, merged: merged };
+  }
+  // How many ceiling cut-outs of w × d (m) fit in a row/column with `gap` between edges and `wall` to the walls.
+  function cutoutFit(L, W, w, d, gap, wall) {
+    var cols = Math.max(0, Math.floor((L - 2 * wall + gap) / (w + gap) + 1e-9)), rows = Math.max(0, Math.floor((W - 2 * wall + gap) / (d + gap) + 1e-9));
+    return { cols: cols, rows: rows, max: cols * rows };
   }
 
   // ---------- Furniture (illustration only) ----------
@@ -239,7 +310,8 @@
     console:   { w: 1.0, d: 0.35, parts: function (w, d) { return [[0,0,w,d,0,0.8,'wood']]; } },
     shelf:     { w: 1.0, d: 0.4, parts: function (w, d) { return [[0,0,w,d,0,2.0,'woodLight']]; } },
     shopCounter:{ w: 1.6, d: 0.6, parts: function (w, d) { return [[0,0,w,d,0,1.0,'dark']]; } },
-    board:     { w: 2.4, d: 0.05, parts: function (w, d) { return [[0,0,w,d,0.9,2.1,'board']]; } }
+    board:     { w: 2.4, d: 0.05, parts: function (w, d) { return [[0,0,w,d,0.9,2.1,'board']]; } },
+    car:       { w: 4.6, d: 1.85, parts: function (w, d) { return [[0.08,0.06,w-0.08,d-0.06,0.2,0.75,'car'],[w*0.3,0.14,w*0.74,d-0.14,0.75,1.32,'carGlass'],[0.6,0,1.25,0.16,0,0.64,'dark'],[w-1.25,0,w-0.6,0.16,0,0.64,'dark'],[0.6,d-0.16,1.25,d,0,0.64,'dark'],[w-1.25,d-0.16,w-0.6,d,0,0.64,'dark']]; } }
   };
 
   // size after rotation (rot: 0 back→+y, 1 back→-x, 2 back→-y, 3 back→+x)
@@ -309,6 +381,12 @@
       case 'shop':
         at('shopCounter', cx, backY('shopCounter'));
         for (var s1 = 0.6; s1 + 0.5 < W - 0.8; s1 += 1.1) { at('shelf', FURN.shelf.d / 2 + g, s1 + 0.5, 1); at('shelf', L - FURN.shelf.d / 2 - g, s1 + 0.5, 3); }
+        break;
+      case 'showroom': // cars on display in rows, a reception desk at the back wall
+        at('shopCounter', Math.min(L - 1, cx + L * 0.25), backY('shopCounter'));
+        var cl = FURN.car.w, cd = FURN.car.d, ncx = Math.max(1, Math.floor((L - 1.0) / (cl + 1.4))), ncy = Math.max(1, Math.floor((W - 2.2) / (cd + 1.6)));
+        for (var ry = 0; ry < ncy; ry++) for (var rx2 = 0; rx2 < ncx; rx2++) at('car', L * (rx2 + 0.5) / ncx, 0.9 + cd / 2 + ry * (cd + 1.6), 0);
+        at('plant', 0.35, W - 0.35); at('plant', L - 0.35, W - 0.35);
         break;
       case 'classroom':
         at('board', cx, W - 0.03 - g);
@@ -424,19 +502,22 @@
     return lm / sum;
   }
   /**
-   * sources: [{x, y, z, lm, half (radians, null = all directions, downward-facing spots otherwise)}]
+   * sources: [{x, y, z, lm, half (radians, null = all directions, downward-facing spots otherwise), aim (optional unit vector of the beam axis; z < 0 points down)}]
    * returns { nx, ny, lux: Float32Array (row-major, y rows), min, max, avg, u0 }
    */
   function illuminanceGrid(sources, L, W, hPlane, nx, ny, mf) {
     mf = mf == null ? 1 : mf;
-    var srcs = sources.map(function (s) { return { x: s.x, y: s.y, z: s.z, half: s.half, I0: peakCandela(s.lm, s.half) }; });
+    var srcs = sources.map(function (s) { // optional s.aim = unit vector the spot points at (default straight down)
+      return { x: s.x, y: s.y, z: s.z, half: s.half, I0: peakCandela(s.lm, s.half), aim: s.aim || null };
+    });
     var lux = new Float32Array(nx * ny), min = Infinity, max = 0, sum = 0;
     for (var j = 0; j < ny; j++) for (var i = 0; i < nx; i++) {
       var x = (i + 0.5) * L / nx, y = (j + 0.5) * W / ny, e = 0;
       for (var k = 0; k < srcs.length; k++) {
         var s = srcs[k], dz = s.z - hPlane; if (dz <= 0) continue;
         var dx = x - s.x, dy = y - s.y, d2 = dx * dx + dy * dy + dz * dz, d = Math.sqrt(d2), cos = dz / d;
-        e += s.I0 * beamProfile(Math.acos(cos), s.half) * cos / d2;
+        var off = s.aim ? Math.acos(Math.max(-1, Math.min(1, (dx * s.aim.x + dy * s.aim.y - dz * s.aim.z) / d))) : Math.acos(cos); // angle from the beam axis
+        e += s.I0 * beamProfile(off, s.half) * cos / d2;
       }
       e *= mf; lux[j * nx + i] = e; sum += e; if (e < min) min = e; if (e > max) max = e;
     }
@@ -444,8 +525,128 @@
     return { nx: nx, ny: ny, lux: lux, min: min, max: max, avg: avg, u0: avg > 0 ? min / avg : 0 };
   }
 
+
+  // ---------- Ready-made fixture distribution designs ----------
+  // Every design returns n points inside the L × W room; clearPoints() afterwards keeps them apart.
+  var PATTERNS = ['grid', 'rows2', 'rows3', 'line', 'ring', 'frame', 'frameC', 'double', 'cross', 'xdiag', 'U', 'cluster', 'diamond', 'hex', 'zigzag', 'corners', 'rings2', 'Lshape', 'Tshape', 'Hshape'];
+  function evenAlong(n, a, b) { var o = []; for (var i = 0; i < n; i++) o.push(a + (b - a) * (i + 0.5) / n); return o; }
+  function pathPoints(n, path) { // n points evenly spread along an open polyline
+    var segs = [], tot = 0, i;
+    for (i = 1; i < path.length; i++) { var l = Math.hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y); segs.push(l); tot += l; }
+    var out = [];
+    for (var k = 0; k < n; k++) { var d = tot * (k + 0.5) / n, j = 0; while (j < segs.length - 1 && d > segs[j]) { d -= segs[j]; j++; }
+      var f = segs[j] ? d / segs[j] : 0; out.push({ x: path[j].x + (path[j + 1].x - path[j].x) * f, y: path[j].y + (path[j + 1].y - path[j].y) * f }); }
+    return out;
+  }
+  function patternPoints(pat, n, L, W) {
+    n = Math.max(1, Math.round(n || 1));
+    var m = Math.min(L, W), long = L >= W, pts = [], i, e = Math.min(Math.max(m * 0.18, 0.3), 1);
+    function P(a, b) { return long ? { x: a, y: b } : { x: b, y: a }; } // a along the long side, b across
+    var A = long ? L : W, B = long ? W : L;
+    function rows(k) { var per = [], left = n; for (i = 0; i < k; i++) { per.push(Math.ceil(left / (k - i))); left -= per[i]; }
+      per.forEach(function (c, r) { var b = B * (r + 0.5) / k; evenAlong(c, 0, A).forEach(function (a) { pts.push(P(a, b)); }); }); }
+    switch (pat) {
+      case 'rows2': rows(Math.min(2, n)); break;
+      case 'rows3': rows(Math.min(3, n)); break;
+      case 'line': evenAlong(n, 0, A).forEach(function (a) { pts.push(P(a, B / 2)); }); break;
+      case 'ring': if (n === 1) pts.push({ x: L / 2, y: W / 2 }); else for (i = 0; i < n; i++) { var an = -Math.PI / 2 + 2 * Math.PI * i / n; pts.push({ x: L / 2 + Math.cos(an) * L * 0.32, y: W / 2 + Math.sin(an) * W * 0.32 }); } break;
+      case 'frame': pts = perimeterPoints(n, L, W, Math.min(e, m / 2 - 0.05)) || [{ x: L / 2, y: W / 2 }]; break;
+      case 'frameC': {
+        var nc = n >= 6 ? Math.max(1, Math.round(n * 0.2)) : n >= 3 ? 1 : 0, no = n - nc;
+        pts = no ? (perimeterPoints(no, L, W, Math.min(e, m / 2 - 0.05)) || []) : [];
+        if (nc === 1) pts.push({ x: L / 2, y: W / 2 });
+        else if (nc > 1) layoutExact(nc, L * 0.34, W * 0.34).points.forEach(function (q) { pts.push({ x: L * 0.33 + q.x, y: W * 0.33 + q.y }); });
+        break; }
+      case 'double': {
+        var no2 = n >= 4 ? Math.round(n * 0.6) : n, ni = n - no2, e1 = Math.min(Math.max(m * 0.14, 0.3), 0.8), e2 = e1 + Math.min(Math.max(m * 0.16, 0.4), 1.2);
+        pts = perimeterPoints(no2, L, W, Math.min(e1, m / 2 - 0.05)) || [];
+        if (ni) { if (m / 2 - e2 >= 0.25) pts = pts.concat(perimeterPoints(ni, L, W, e2) || []); else layoutExact(ni, L * 0.3, W * 0.3).points.forEach(function (q) { pts.push({ x: L * 0.35 + q.x, y: W * 0.35 + q.y }); }); }
+        break; }
+      case 'cross': {
+        var c0 = n % 2, rest = n - c0, na = 2 * Math.round(rest * A / (2 * (A + B))), nb = rest - na;
+        if (c0) pts.push({ x: L / 2, y: W / 2 });
+        function arm(cnt, half, edge, along) { for (var s = 0; s < 2; s++) { var c = s ? Math.floor(cnt / 2) : Math.ceil(cnt / 2); for (var k = 0; k < c; k++) { var dd = (half - edge) * (c0 ? (k + 1) / c : (k + 0.5) / c); var v = s ? half - dd : half + dd; pts.push(along ? P(v, B / 2) : P(A / 2, v)); } } }
+        arm(na, A / 2, Math.min(Math.max(A * 0.1, 0.3), 0.8), true); arm(nb, B / 2, Math.min(Math.max(B * 0.1, 0.3), 0.8), false);
+        break; }
+      case 'xdiag': {
+        var n1 = Math.ceil(n / 2), n2 = n - n1, ex = Math.min(Math.max(L * 0.12, 0.3), 0.9), ey = Math.min(Math.max(W * 0.12, 0.3), 0.9);
+        pts = pathPoints(n1, [{ x: ex, y: ey }, { x: L - ex, y: W - ey }]).concat(n2 ? pathPoints(n2, [{ x: L - ex, y: ey }, { x: ex, y: W - ey }]) : []);
+        break; }
+      case 'U': { var eu = Math.min(e, m / 2 - 0.05); pts = pathPoints(n, [{ x: eu, y: W * 0.3 }, { x: eu, y: W - eu }, { x: L - eu, y: W - eu }, { x: L - eu, y: W * 0.3 }]); break; }
+      case 'cluster': {
+        var cc = n <= 4 ? [[0.5, 0.5]] : n <= 9 ? (long ? [[0.27, 0.5], [0.73, 0.5]] : [[0.5, 0.27], [0.5, 0.73]]) : [[0.27, 0.27], [0.73, 0.27], [0.27, 0.73], [0.73, 0.73]];
+        var rc = Math.min(0.45, m * 0.11), left2 = n;
+        cc.forEach(function (c, ci) { var k = Math.ceil(left2 / (cc.length - ci)); left2 -= k;
+          for (var j = 0; j < k; j++) { if (k === 1) { pts.push({ x: c[0] * L, y: c[1] * W }); continue; } var a2 = Math.PI / 4 + 2 * Math.PI * j / k; pts.push({ x: c[0] * L + Math.cos(a2) * rc, y: c[1] * W + Math.sin(a2) * rc }); } });
+        break; }
+      case 'diamond': { var dx = Math.min(Math.max(L * 0.12, 0.3), 1), dy = Math.min(Math.max(W * 0.12, 0.3), 1);
+        pts = n < 4 ? layoutExact(n, L, W).points : pathPoints(n, [{ x: L / 2, y: dy }, { x: L - dx, y: W / 2 }, { x: L / 2, y: W - dy }, { x: dx, y: W / 2 }, { x: L / 2, y: dy }]); break; }
+      case 'hex': { // honeycomb: rows shifted by half a step, spacing close to equal in both directions
+        var hr = Math.max(1, Math.round(Math.sqrt(n * B / (A * 0.866)))), per2 = [], lf = n;
+        for (i = 0; i < hr; i++) { per2.push(Math.ceil(lf / (hr - i))); lf -= per2[i]; }
+        per2.forEach(function (c, r) { var b = B * (r + 0.5) / hr, sh = r % 2 ? 0.25 : -0.25; for (var k = 0; k < c; k++) pts.push(P(Math.min(A - 0.05, Math.max(0.05, A * (k + 0.5 + (c > 1 ? sh : 0)) / c)), b)); }); break; }
+      case 'zigzag': { for (i = 0; i < n; i++) pts.push(P(A * (i + 0.5) / n, B * (i % 2 ? 0.7 : 0.3))); break; }
+      case 'corners': { var ce = Math.min(e, m / 2 - 0.05), cc4 = [[ce, ce], [L - ce, ce], [L - ce, W - ce], [ce, W - ce]], sp4 = Math.min(0.5, m * 0.12), left4 = n;
+        cc4.forEach(function (c, ci) { var k = Math.ceil(left4 / (4 - ci)); left4 -= k; var sx = c[0] < L / 2 ? 1 : -1, sy = c[1] < W / 2 ? 1 : -1;
+          for (var j = 0; j < k; j++) { var q = Math.floor((j + 1) / 2), along = j % 2; pts.push(j === 0 ? { x: c[0], y: c[1] } : along ? { x: c[0] + sx * sp4 * q, y: c[1] } : { x: c[0], y: c[1] + sy * sp4 * q }); } }); break; }
+      case 'rings2': { if (n < 4) { pts = n === 1 ? [{ x: L / 2, y: W / 2 }] : patternPoints('ring', n, L, W); break; }
+        var no3 = Math.round(n * 0.62), ni3 = n - no3;
+        for (i = 0; i < no3; i++) { var a3 = -Math.PI / 2 + 2 * Math.PI * i / no3; pts.push({ x: L / 2 + Math.cos(a3) * L * 0.36, y: W / 2 + Math.sin(a3) * W * 0.36 }); }
+        for (i = 0; i < ni3; i++) { var a4 = -Math.PI / 2 + Math.PI / ni3 + 2 * Math.PI * i / ni3; pts.push(ni3 === 1 ? { x: L / 2, y: W / 2 } : { x: L / 2 + Math.cos(a4) * L * 0.17, y: W / 2 + Math.sin(a4) * W * 0.17 }); } break; }
+      case 'Lshape': { var el = Math.min(e, m / 2 - 0.05); pts = pathPoints(n, [{ x: el, y: el }, { x: el, y: W - el }, { x: L - el, y: W - el }]); break; }
+      case 'Tshape': { var et = Math.min(e, m / 2 - 0.05), top = Math.round(n * A / (A + B * 0.8)), stem = n - top;
+        pathPoints(top, [P(et, et), P(A - et, et)]).forEach(function (q) { pts.push(q); });
+        if (stem) evenAlong(stem, et + Math.min(0.5, B * 0.15), B - et).forEach(function (b) { pts.push(P(A / 2, b)); }); break; }
+      case 'Hshape': { var eh = Math.min(e, m / 2 - 0.05), side = Math.round(n * 0.35), bar = n - 2 * side; if (side < 1) { pts = layoutExact(n, L, W).points; break; }
+        evenAlong(side, eh, B - eh).forEach(function (b) { pts.push(P(eh, b)); pts.push(P(A - eh, b)); });
+        if (bar > 0) evenAlong(bar, eh + Math.min(0.5, A * 0.12), A - eh - Math.min(0.5, A * 0.12)).forEach(function (a) { pts.push(P(a, B / 2)); }); break; }
+      default: pts = layoutExact(n, L, W).points;
+    }
+    return pts.slice(0, n).map(function (p) { return { x: Math.min(Math.max(p.x, 0.05), L - 0.05), y: Math.min(Math.max(p.y, 0.05), W - 0.05) }; });
+  }
+
+  // ---------- No overlaps: keep every piece clear of the others and of ceiling items ----------
+  // points: [{x, y, hw, hd}] (half sizes, m); obstacles: circles {x, y, r} or boxes {x0, y0, x1, y1}, each may carry its own gap.
+  // A piece that overlaps goes to the nearest free spot; with o.drop it is removed when the room has none left.
+  function clearPoints(points, obstacles, L, W, o) {
+    o = o || {}; var gap = o.gap == null ? 0.08 : o.gap, wall = o.wall == null ? 0.05 : o.wall, poly = o.poly || null, order = o.order || null;
+    var placed = [], out = new Array(points.length), moved = 0, removed = 0, conflict = 0;
+    function boxHit(x, y, hw, hd, b, g) { return x + hw > b.x0 - g + 1e-9 && x - hw < b.x1 + g - 1e-9 && y + hd > b.y0 - g + 1e-9 && y - hd < b.y1 + g - 1e-9; }
+    function circHit(x, y, hw, hd, c, g) { var dx = Math.max(Math.abs(x - c.x) - hw, 0), dy = Math.max(Math.abs(y - c.y) - hd, 0); return Math.hypot(dx, dy) < c.r + g - 1e-9; }
+    function free(x, y, hw, hd) {
+      var mw = Math.min(hw + wall, L / 2), md = Math.min(hd + wall, W / 2);
+      if (x < mw - 1e-9 || x > L - mw + 1e-9 || y < md - 1e-9 || y > W - md + 1e-9) return false;
+      if (poly && (!inPoly(x, y, poly) || distToEdges(x, y, poly) < Math.min(Math.max(hw, hd), 0.3) + wall - 1e-9)) return false;
+      for (var i = 0; i < obstacles.length; i++) { var b = obstacles[i], g = b.gap == null ? gap : b.gap; if (b.r != null ? circHit(x, y, hw, hd, b, g) : boxHit(x, y, hw, hd, b, g)) return false; }
+      for (i = 0; i < placed.length; i++) { var q = placed[i]; if (boxHit(x, y, hw, hd, { x0: q.x - q.hw, y0: q.y - q.hd, x1: q.x + q.hw, y1: q.y + q.hd }, gap)) return false; }
+      return true;
+    }
+    var idx = order || points.map(function (_, i) { return i; });
+    idx.forEach(function (i) {
+      var p = points[i], hw = p.hw || 0, hd = p.hd || 0;
+      if (free(p.x, p.y, hw, hd)) { placed.push({ x: p.x, y: p.y, hw: hw, hd: hd }); out[i] = p; return; }
+      // nearest free spot: rings of growing size around the piece on a 5 cm (10 cm in big rooms) grid
+      var st = L * W > 60 ? 0.1 : 0.05, maxK = Math.ceil(Math.hypot(L, W) / st), best = null;
+      for (var k = 1; k <= maxK && !best; k++) {
+        var bd = Infinity;
+        for (var a = -k; a <= k; a++) for (var b2 = -k; b2 <= k; b2++) { if (Math.abs(a) !== k && Math.abs(b2) !== k) continue;
+          var x = p.x + a * st, y = p.y + b2 * st; if (x < 0 || y < 0 || x > L || y > W) continue;
+          var d = Math.hypot(a, b2); if (d < bd && free(x, y, hw, hd)) { bd = d; best = { x: x, y: y }; } }
+      }
+      if (best) { var np = Object.assign({}, p, { x: Math.round(best.x * 1000) / 1000, y: Math.round(best.y * 1000) / 1000, moved: true }); placed.push({ x: np.x, y: np.y, hw: hw, hd: hd }); out[i] = np; moved++; }
+      else if (o.drop) { out[i] = null; removed++; }
+      else { placed.push({ x: p.x, y: p.y, hw: hw, hd: hd }); out[i] = Object.assign({}, p, { conflict: true }); conflict++; }
+    });
+    return { points: out.filter(function (q) { return q; }), moved: moved, removed: removed, conflict: conflict };
+  }
+  // do two pieces overlap? (for checks and tests)
+  function overlaps(points, gap) { gap = gap || 0; var n = 0;
+    for (var i = 0; i < points.length; i++) for (var j = i + 1; j < points.length; j++) { var a = points[i], b = points[j];
+      if (Math.abs(a.x - b.x) < (a.hw || 0) + (b.hw || 0) + gap - 1e-6 && Math.abs(a.y - b.y) < (a.hd || 0) + (b.hd || 0) + gap - 1e-6) n++; }
+    return n; }
+
   var api = { calculate: calculate, layout: layout, arrange: arrange, metrics: metrics, roomIndex: roomIndex, estimateUF: estimateUF,
-              parseNumber: num, illuminanceGrid: illuminanceGrid, peakCandela: peakCandela, beamProfile: beamProfile, layoutExact: layoutExact, clampOpening: clampOpening, openingSpan: openingSpan, nearestWall: nearestWall, wallLen: wallLen, spotDiameter: spotDiameter, beamCoverage: beamCoverage, FURN: FURN, furnitureLayout: furnitureLayout, pieceBoxes: pieceBoxes, pieceSize: pieceSize, clampPiece: clampPiece, ROOM_PRESETS: ROOM_PRESETS, DEFAULTS: DEFAULTS, LIMITS: LIMITS };
+              parseNumber: num, polyArea: polyArea, polyPerimeter: polyPerimeter, inPoly: inPoly, distToEdges: distToEdges, layoutPolygon: layoutPolygon, avoidObstacles: avoidObstacles, clearPoints: clearPoints, overlaps: overlaps, patternPoints: patternPoints, PATTERNS: PATTERNS, snapToTiles: snapToTiles, cutoutFit: cutoutFit, illuminanceGrid: illuminanceGrid, peakCandela: peakCandela, beamProfile: beamProfile, layoutExact: layoutExact, clampOpening: clampOpening, openingSpan: openingSpan, nearestWall: nearestWall, wallLen: wallLen, spotDiameter: spotDiameter, beamCoverage: beamCoverage, FURN: FURN, furnitureLayout: furnitureLayout, pieceBoxes: pieceBoxes, pieceSize: pieceSize, clampPiece: clampPiece, ROOM_PRESETS: ROOM_PRESETS, DEFAULTS: DEFAULTS, LIMITS: LIMITS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.LightCalc = api;
 })(this);
